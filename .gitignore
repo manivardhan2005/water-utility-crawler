@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.env
+
+# Project Output
+output/
+*.log
+crawled_data.db
+*.json
+*.txt
+
+# Editor
+.vscode/
+.idea/
