@@ -2,9 +2,18 @@ import scrapy
 from scrapy.crawler import CrawlerProcess
 from scrapy.spiders import CrawlSpider, Rule, SitemapSpider
 from scrapy.linkextractors import LinkExtractor
+from scrapy.http import HtmlResponse
 import crawler_config
 import os
 import json
+import logging
+
+# Suppress overly verbose logs
+logging.getLogger('scrapy').setLevel(logging.WARNING)
+logging.getLogger('scrapy.core.scraper').setLevel(logging.CRITICAL)
+logging.getLogger('scrapy.downloadermiddlewares.robotstxt').setLevel(logging.CRITICAL)
+logging.getLogger('twisted').setLevel(logging.CRITICAL)
+logging.getLogger('scrapy.core.engine').setLevel(logging.WARNING)
 
 class WaterUtilitySitemapSpider(SitemapSpider):
     name = "water_sitemap_spider"
@@ -12,21 +21,19 @@ class WaterUtilitySitemapSpider(SitemapSpider):
     def __init__(self, key, config, *args, **kwargs):
         self.key = key
         self.allowed_domains = config['allowed_domains']
-        # Scrapy SitemapSpider expects 'sitemap_urls'. 
-        # We will try standard paths if not provided.
         base_url = config['url'].rstrip('/')
         self.sitemap_urls = [
             f"{base_url}/sitemap.xml",
             f"{base_url}/sitemap_index.xml",
-            f"{base_url}/robots.txt" # Scrapy can sometimes find sitemaps here? No, usually separate.
+            f"{base_url}/robots.txt"
         ]
-        # Custom logic: if robots.txt has sitemap, we should use it. 
-        # For now, we'll try common locations.
         
         self.custom_settings = {
              'ROBOTSTXT_OBEY': crawler_config.ROBOTSTXT_OBEY,
              'USER_AGENT': crawler_config.USER_AGENT,
              'DOWNLOAD_DELAY': config.get('download_delay', crawler_config.STANDARD_DELAY),
+             'LOG_LEVEL': 'WARNING',
+             'DOWNLOAD_FAIL_ON_DATALOSS': False,
         }
         super(WaterUtilitySitemapSpider, self).__init__(*args, **kwargs)
 
@@ -35,11 +42,10 @@ class WaterUtilitySitemapSpider(SitemapSpider):
             yield entry
 
     def parse(self, response):
-        # SitemapSpider calls parse for matched entries
         yield {
             'url': response.url,
-            'title': response.meta.get('title', ''), # Sitemaps rarely have titles, mostly just URLs
-            'depth': 0, # Flat structure from sitemap
+            'title': response.meta.get('title', ''),
+            'depth': 0,
             'referer': 'sitemap.xml',
             'domain': self.key
         }
@@ -51,8 +57,6 @@ class WaterUtilitySpider(CrawlSpider):
         self.key = key
         self.allowed_domains = config['allowed_domains']
         self.start_urls = [config['url']]
-        # custom_settings in __init__ is ignored by Scrapy.
-        # We rely on the pipeline to sort items.
         super(WaterUtilitySpider, self).__init__(*args, **kwargs)
 
     rules = (
@@ -60,13 +64,24 @@ class WaterUtilitySpider(CrawlSpider):
     )
 
     def parse_item(self, response):
+        # Strict check: only process HTML responses
+        if not isinstance(response, HtmlResponse):
+            return
+
         referer = response.request.headers.get('Referer', None)
         if referer:
             referer = referer.decode('utf-8', errors='ignore')
             
+        # Try to extract title, but safely handle non-text responses if the type check failed somehow
+        try:
+            title = response.css('title::text').get()
+        except Exception:
+            # If extracting title fails (e.g. not text), just return/skip
+            return
+
         yield {
             'url': response.url,
-            'title': response.css('title::text').get(),
+            'title': title,
             'depth': response.meta.get('depth', 0),
             'referer': referer,
             'domain': self.key
@@ -133,7 +148,7 @@ class SQLitePipeline:
             ))
             self.conn.commit()
         except Exception as e:
-            pass # logging could go here
+            pass 
             
         return item
 
@@ -149,16 +164,18 @@ def run_spider():
         'ROBOTSTXT_OBEY': crawler_config.ROBOTSTXT_OBEY,
         'USER_AGENT': crawler_config.USER_AGENT,
         'DEPTH_LIMIT': crawler_config.DEPTH_LIMIT,
-        'LOG_LEVEL': 'INFO'
+        'LOG_LEVEL': 'WARNING', # Only show warnings and errors
+        'DOWNLOAD_FAIL_ON_DATALOSS': False, # Ignore partial download errors
+        'RETRY_ENABLED': False, # Speed up by failing fast on bad links
+        'COOKIES_ENABLED': False, # Improve performance
     })
     
     for key, config in crawler_config.TARGETS.items():
         if config['type'] == 'scrapy':
-            print(f"Scheduling standard spider for: {key}")
+            # print(f"Scheduling standard spider for: {key}") # Reduced noise
             process.crawl(WaterUtilitySpider, key=key, config=config, download_delay=config.get('download_delay', 1.0))
             
-            print(f"Scheduling sitemap spider for: {key}")
-            # Use the SitemapSpider
+            # print(f"Scheduling sitemap spider for: {key}")
             process.crawl(WaterUtilitySitemapSpider, key=key, config=config, download_delay=config.get('download_delay', 1.0))
     
     process.start()
